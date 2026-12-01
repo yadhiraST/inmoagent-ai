@@ -1,0 +1,54 @@
+# Credenciales
+.env
+.env.*
+!.env.example
+
+# Entorno virtual de Python
+.venv/
+venv/
+
+# Archivos temporales de Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# Bases de datos y modelos locales
+*.db
+*.db-wal
+*.db-shm
+backend/data/chroma_db/
+backend/data/embedding_model/
+
+# Respaldo de Google Drive
+InmoAgentAI/
+
+# Node.js y Next.js
+node_modules/
+.next/
+out/
+dist/
+
+# Archivos temporales
+*.log
+.DS_Store
+Thumbs.db
+
+# Comprobantes generados
+backend/comprobante_visita.html
+backend/notificacion_demo.html
+# Datos locales y exportaciones
+backend/data/
+*.sqlite
+*.sqlite3
+*.zip
+
+# Notebooks que pueden contener credenciales
+notebooks/
+*.ipynb
+
+# Configuración local de despliegue
+.vercel/
+
+# Otros archivos privados
+*.pem
+*.key

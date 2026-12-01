@@ -1,0 +1,13 @@
+fastapi
+uvicorn[standard]
+google-genai
+chromadb==1.5.9
+sentence-transformers==5.7.0
+pandas
+requests
+python-dotenv
+pydantic
+jinja2
+
+python-telegram-bot
+httpx
