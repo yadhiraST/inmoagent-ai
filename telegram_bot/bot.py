@@ -174,7 +174,7 @@ async def consultar_agente(update, context, mensaje):
 
         respuesta = respuesta.replace(
             "**", ""
-        ).replace("`", "")
+        ).replace("`", "").replace("### ", "").replace("## ", "")
 
         opciones = []
 
@@ -206,25 +206,14 @@ async def consultar_agente(update, context, mensaje):
             )
 
         # Generar botones únicos para evitar confirmaciones antiguas
-        teclado = None
+        teclado = MENU
 
         if opciones:
-            nonce = secrets.token_hex(5)
-            botones = {}
-            filas = []
-
-            for i, (texto, comando) in enumerate(opciones):
-                clave = f"ia:{nonce}:{i}"
-                botones[clave] = comando
-
-                filas.append([
-                    InlineKeyboardButton(
-                        texto, callback_data=clave
-                    )
-                ])
-
-            context.user_data["botones"] = botones
-            teclado = InlineKeyboardMarkup(filas)
+            teclado = ReplyKeyboardMarkup(
+                [[texto] for texto, comando in opciones]
+                + [["🔄 Reiniciar"]],
+                resize_keyboard=True
+            )
 
         # Dividir respuestas largas
         partes = [
@@ -339,14 +328,20 @@ async def procesar_mensaje(
         "🗓️ Agendar visita":
             "Quiero agendar una visita a un inmueble.",
 
-        "🧾 Mi comprobante":
-            "/notificacion",
+        "🧾 Mi comprobante": "/notificacion",
+        "🧾 Ver mi comprobante": "/notificacion",
 
-        "❓ Ayuda":
-            "/ayuda",
+        "✅ Confirmar visita": "/confirmar",
+        "❌ Cancelar visita": "/cancelar",
 
-        "🔄 Reiniciar":
-            "/reset"
+        "📧 Enviar a mi correo": "/correo",
+        "Enviar a mi correo": "/correo",
+
+        "✅ Autorizar envío": "/correo confirmar",
+        "❌ Cancelar envío": "/correo cancelar",
+
+        "❓ Ayuda": "/ayuda",
+        "🔄 Reiniciar": "/reset"
     }
 
     mensaje = opciones.get(mensaje, mensaje)
