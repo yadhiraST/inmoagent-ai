@@ -4,6 +4,7 @@
 # ============================================================
 
 import os
+import requests
 import ssl
 import smtplib
 from datetime import datetime
@@ -77,13 +78,16 @@ def generar_notificacion(id_visita: str) -> dict:
 # ============================================================
 # 2. ENVIAR CORREO ELECTRÓNICO (SMTP)
 # ============================================================
-def enviar_correo(id_visita: str) -> dict:
+def enviar_correo_smtp(id_visita: str) -> dict:
     """Envía el comprobante de una solicitud al correo del cliente."""
     
     # Verificamos si el envío está habilitado en el .env
     habilitado = os.getenv("SMTP_HABILITADO", "False").lower() == "true"
     if not habilitado:
-        return {"enviado": False, "aviso": "El envío de correos está desactivado en el sistema."}
+        return {
+    "enviado": False,
+    "error": "El envío de correos está desactivado en el sistema."
+}
 
     # Obtenemos los datos y el HTML
     resultado = generar_notificacion(id_visita)
@@ -112,3 +116,117 @@ def enviar_correo(id_visita: str) -> dict:
         return {"enviado": True, "aviso": "Correo enviado correctamente."}
     except Exception as e:
         return {"enviado": False, "error": f"Fallo en el servidor SMTP: {str(e)}"}
+    # ============================================================
+# 3. ENVÍO DE CORREO MEDIANTE RESEND API (HTTPS)
+# ============================================================
+
+def enviar_correo_resend(id_visita: str) -> dict:
+    """Envía el comprobante mediante la API de Resend."""
+
+    api_key = os.getenv("RESEND_API_KEY", "").strip()
+
+    if not api_key:
+        return {
+            "enviado": False,
+            "error": "Resend no está configurado."
+        }
+
+    # Recuperar el comprobante de la visita registrada.
+    resultado = generar_notificacion(id_visita)
+
+    if "error" in resultado:
+        return {
+            "enviado": False,
+            "error": resultado["error"]
+        }
+
+    destinatario = resultado["destinatario"].strip()
+
+    # Restringir los envíos al correo autorizado para la demo.
+    correo_prueba = os.getenv(
+        "RESEND_TEST_EMAIL", ""
+    ).strip().lower()
+
+    if not correo_prueba:
+        return {
+            "enviado": False,
+            "error": "No se ha configurado el correo de prueba."
+        }
+
+    if destinatario.lower() != correo_prueba:
+        return {
+            "enviado": False,
+            "error": (
+                "El envío está disponible únicamente para el "
+                "correo autorizado de la demostración. "
+                "Puedes descargar tu comprobante."
+            )
+        }
+
+    remitente = os.getenv(
+        "RESEND_FROM",
+        "InmoAgent AI <onboarding@resend.dev>"
+    )
+
+    # Credenciales y prevención de envíos duplicados.
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "Idempotency-Key": f"visita-{id_visita}"
+    }
+
+    datos = {
+        "from": remitente,
+        "to": [destinatario],
+        "subject": resultado["asunto"],
+        "html": resultado["html"]
+    }
+
+    try:
+        respuesta = requests.post(
+            "https://api.resend.com/emails",
+            headers=headers,
+            json=datos,
+            timeout=20
+        )
+
+        if respuesta.ok:
+            return {
+                "enviado": True,
+                "aviso": "Correo aceptado por el servicio de envío.",
+                "id_correo": respuesta.json().get("id")
+            }
+
+        # Registrar el estado sin exponer credenciales.
+        print(f"Resend HTTP: {respuesta.status_code}")
+
+        return {
+            "enviado": False,
+            "error": (
+                f"El servicio de correo rechazó el envío "
+                f"(HTTP {respuesta.status_code})."
+            )
+        }
+
+    except requests.RequestException:
+        return {
+            "enviado": False,
+            "error": "No se pudo conectar con el servicio de correo."
+        }
+
+
+# ============================================================
+# 4. SELECCIONAR PROVEEDOR DE CORREO
+# ============================================================
+
+def enviar_correo(id_visita: str) -> dict:
+    """Selecciona Resend en la nube o SMTP en local."""
+
+    proveedor = os.getenv(
+        "EMAIL_PROVIDER", "smtp"
+    ).strip().lower()
+
+    if proveedor == "resend":
+        return enviar_correo_resend(id_visita)
+
+    return enviar_correo_smtp(id_visita)
