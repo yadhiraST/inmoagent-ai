@@ -1,158 +1,479 @@
+
 import os
-import re
+import time
+import secrets
 import httpx
+
+from collections import deque
 from io import BytesIO
 from pathlib import Path
 from dotenv import load_dotenv
-from telegram import Update, BotCommand, ReplyKeyboardMarkup, InputFile, InlineKeyboardButton, InlineKeyboardMarkup
+
+from telegram import (
+    Update, BotCommand, ReplyKeyboardMarkup,
+    InputFile, InlineKeyboardButton, InlineKeyboardMarkup
+)
 from telegram.constants import ChatAction
-from telegram.ext import Application, MessageHandler, ContextTypes, filters, CallbackQueryHandler
+from telegram.error import TelegramError
+from telegram.ext import (
+    Application, MessageHandler, ContextTypes,
+    filters, CallbackQueryHandler
+)
 
 # ============================================================
 # CONFIGURACIÓN
 # ============================================================
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / "backend" / ".env")
 
-TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-TELEGRAM_PUBLICO = os.getenv("TELEGRAM_PUBLICO", "True").lower() == "true"
-BACKEND_URL = os.getenv("BACKEND_URL", "http://127.0.0.1:8000").rstrip("/")
-USUARIOS_AUTORIZADOS = {u.strip() for u in os.getenv("TELEGRAM_ALLOWED_USER_IDS", "").split(",") if u.strip()}
+TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+
+BACKEND_URL = os.getenv(
+    "BACKEND_URL", "http://127.0.0.1:8000"
+).rstrip("/")
+
+TELEGRAM_PUBLICO = os.getenv(
+    "TELEGRAM_PUBLICO", "False"
+).lower() == "true"
+
+USUARIOS_AUTORIZADOS = {
+    u.strip()
+    for u in os.getenv(
+        "TELEGRAM_ALLOWED_USER_IDS", ""
+    ).split(",")
+    if u.strip()
+}
+
+SOLICITUDES = deque()
 
 MENU = ReplyKeyboardMarkup(
     [
         ["🏢 Buscar inmuebles", "📋 Requisitos"],
         ["🗓️ Agendar visita", "🧾 Mi comprobante"],
-        ["❓ Ayuda"]
-    ], resize_keyboard=True
+        ["❓ Ayuda", "🔄 Reiniciar"]
+    ],
+    resize_keyboard=True
 )
 
 BIENVENIDA = """
-🏢 ¡Hola! Soy InmoAgent AI, tu asesor inmobiliario.
+🏢 ¡Hola! Soy InmoAgent AI, tu asistente inmobiliario.
 
-Estoy aquí para ayudarte a encontrar el departamento o casa de tus sueños en Lima.
+Puedo ayudarte a:
+
+🏠 Buscar departamentos y casas.
+📋 Consultar requisitos de alquiler.
+📍 Encontrar inmuebles cercanos.
+🗓️ Registrar solicitudes de visita.
+🧾 Generar comprobantes.
+
+El catálogo contiene datos históricos y las solicitudes
+de visita quedan pendientes de revisión.
 
 ¿Qué estás buscando hoy?
 """.strip()
 
+
+def autorizado(update):
+    return (
+        TELEGRAM_PUBLICO
+        or str(update.effective_user.id)
+        in USUARIOS_AUTORIZADOS
+    )
+
+
+def permitir_consulta(context):
+    ahora = time.monotonic()
+
+    historial = context.user_data.setdefault(
+        "consultas", deque()
+    )
+
+    for cola in (historial, SOLICITUDES):
+        while cola and ahora - cola[0] >= 60:
+            cola.popleft()
+
+    if len(historial) >= 8 or len(SOLICITUDES) >= 10:
+        return False
+
+    historial.append(ahora)
+    SOLICITUDES.append(ahora)
+    return True
+
+
 # ============================================================
-# FUNCIONES DE API
+# CONEXIÓN CON FASTAPI
 # ============================================================
+
 async def crear_sesion():
     async with httpx.AsyncClient(timeout=30) as c:
-        r = await c.post(f"{BACKEND_URL}/api/sesiones")
+        r = await c.post(
+            f"{BACKEND_URL}/api/sesiones"
+        )
         r.raise_for_status()
-        return r.json()
+        return r.json()["session_id"]
+
 
 async def enviar_al_agente(session_id, mensaje):
-    async with httpx.AsyncClient(timeout=120) as c:
-        r = await c.post(f"{BACKEND_URL}/api/chat", json={"session_id": session_id, "mensaje": mensaje})
+    async with httpx.AsyncClient(timeout=150) as c:
+        r = await c.post(
+            f"{BACKEND_URL}/api/chat",
+            json={
+                "session_id": session_id,
+                "mensaje": mensaje
+            }
+        )
         r.raise_for_status()
         return r.json()
 
+
 # ============================================================
-# PROCESAMIENTO
+# PROCESAMIENTO DE SOLICITUDES
 # ============================================================
-async def procesar_mensaje(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.message
-    if not msg or update.effective_chat.type != "private": return
 
-    usuario_id = str(update.effective_user.id)
-    mensaje = (msg.text or "").strip()
-    if not mensaje: return
+async def consultar_agente(update, context, mensaje):
 
-    if mensaje == "/start":
-        if not context.user_data.get("session_id"):
-            sesion = await crear_sesion()
-            context.user_data["session_id"] = sesion["session_id"]
-        await msg.reply_text(BIENVENIDA, reply_markup=MENU)
+    chat = update.effective_chat
+
+    if len(mensaje) > 2000:
+        await chat.send_message(
+            "Escribe un mensaje de hasta 2000 caracteres."
+        )
         return
 
-    # Si es un botón del menú, lo convertimos a texto natural
-    opciones = {
-        "🏢 Buscar inmuebles": "Quiero buscar una propiedad en alquiler.",
-        "📋 Requisitos": "¿Qué documentos necesito para alquilar?",
-        "🗓️ Agendar visita": "Quiero agendar una visita a un inmueble.",
-        "🧾 Mi comprobante": "/notificacion",
-        "❓ Ayuda": "/ayuda"
-    }
-    mensaje = opciones.get(mensaje, mensaje)
-
-    if mensaje == "/ayuda":
-        await msg.reply_text("Puedes hablarme normal. Por ejemplo:\n- 'Busco un depa en Miraflores de 2000 soles'\n- 'Quiero visitar el INM0001 el viernes a las 10am'\n- 'Envíame mi comprobante por correo'.")
+    if not permitir_consulta(context):
+        await chat.send_message(
+            "Has alcanzado el límite temporal de consultas. "
+            "Intenta nuevamente en un minuto."
+        )
         return
 
-    session_id = context.user_data.get("session_id")
-    if not session_id:
-        await msg.reply_text("Escribe /start para comenzar.")
-        return
-
-    await update.effective_chat.send_action(action=ChatAction.TYPING)
+    context.user_data.pop("botones", None)
 
     try:
-        resultado = await enviar_al_agente(session_id, mensaje)
-        respuesta = resultado.get("respuesta", "No obtuve respuesta.")
-        
-        # Limpiamos formato Markdown
-        respuesta = respuesta.replace("**", "").replace("`", "")
-        
-        # Si hay una propuesta pendiente, mostramos BOTONES VISUALES
-        if resultado.get("pendiente_confirmacion"):
-            teclado = InlineKeyboardMarkup([
-                [InlineKeyboardButton("✅ Sí, confirmar visita", callback_data="confirmar_visita")],
-                [InlineKeyboardButton("❌ No, cancelar", callback_data="cancelar_visita")]
-            ])
-            await msg.reply_text(respuesta, reply_markup=teclado)
-        else:
-            await msg.reply_text(respuesta)
 
-        # Enviar comprobante si existe
-        if resultado.get("comprobante"):
-            archivo = BytesIO(resultado["comprobante"]["html"].encode("utf-8"))
-            await msg.reply_document(
-                document=InputFile(archivo, filename="comprobante.html"),
-                caption="🧾 Tu comprobante. Puedes pedir que lo enviemos a tu correo."
+        await chat.send_action(
+            action=ChatAction.TYPING
+        )
+
+        session_id = context.user_data.get(
+            "session_id"
+        )
+
+        if not session_id:
+            session_id = await crear_sesion()
+            context.user_data["session_id"] = session_id
+
+        resultado = await enviar_al_agente(
+            session_id, mensaje
+        )
+
+        respuesta = resultado.get(
+            "respuesta", "No obtuve respuesta."
+        )
+
+        respuesta = respuesta.replace(
+            "**", ""
+        ).replace("`", "")
+
+        opciones = []
+
+        # Confirmación de visitas
+        if resultado.get("pendiente_confirmacion"):
+            opciones.extend([
+                ("✅ Confirmar visita", "/confirmar"),
+                ("❌ Cancelar visita", "/cancelar")
+            ])
+
+        # Confirmación del correo
+        if resultado.get("pendiente_correo"):
+            opciones.extend([
+                ("✅ Autorizar envío", "/correo confirmar"),
+                ("❌ Cancelar envío", "/correo cancelar")
+            ])
+
+        # Comprobante de visita registrada
+        if "registrar_visita" in resultado.get("tools", []):
+            opciones.append(
+                ("🧾 Ver mi comprobante", "/notificacion")
+            )
+
+        comprobante = resultado.get("comprobante")
+
+        if comprobante:
+            opciones.append(
+                ("📧 Enviar a mi correo", "/correo")
+            )
+
+        # Generar botones únicos para evitar confirmaciones antiguas
+        teclado = None
+
+        if opciones:
+            nonce = secrets.token_hex(5)
+            botones = {}
+            filas = []
+
+            for i, (texto, comando) in enumerate(opciones):
+                clave = f"ia:{nonce}:{i}"
+                botones[clave] = comando
+
+                filas.append([
+                    InlineKeyboardButton(
+                        texto, callback_data=clave
+                    )
+                ])
+
+            context.user_data["botones"] = botones
+            teclado = InlineKeyboardMarkup(filas)
+
+        # Dividir respuestas largas
+        partes = [
+            respuesta[i:i + 1800]
+            for i in range(0, len(respuesta), 1800)
+        ] or ["No obtuve respuesta."]
+
+        for i, parte in enumerate(partes):
+            await chat.send_message(
+                parte,
+                reply_markup=(
+                    teclado if i == len(partes) - 1 else None
+                )
+            )
+
+        # Enviar archivo HTML
+        if comprobante:
+            archivo = BytesIO(
+                comprobante["html"].encode("utf-8")
+            )
+
+            await chat.send_document(
+                document=InputFile(
+                    archivo,
+                    filename="comprobante.html"
+                ),
+                caption="🧾 Tu comprobante de solicitud de visita."
+            )
+
+        if resultado.get("sesion_cerrada"):
+            context.user_data.pop("session_id", None)
+            context.user_data.pop("botones", None)
+
+    except httpx.HTTPStatusError as e:
+
+        if e.response.status_code == 401:
+            context.user_data.pop("session_id", None)
+
+            await chat.send_message(
+                "Tu sesión expiró. Escribe /start "
+                "y vuelve a realizar tu consulta.",
+                reply_markup=MENU
+            )
+
+        else:
+            print(
+                f"Backend HTTP {e.response.status_code}",
+                flush=True
+            )
+
+            await chat.send_message(
+                "⚠️ El servidor no pudo procesar tu solicitud."
             )
 
     except Exception as e:
-        await msg.reply_text("⚠️ Error de conexión con el servidor.")
+
+        print(type(e).__name__, flush=True)
+
+        await chat.send_message(
+            "⚠️ No pude verificar el resultado. "
+            "Si confirmaste una visita o un correo, "
+            "revisa antes de repetir la operación."
+        )
+
 
 # ============================================================
-# MANEJO DE BOTONES (CallbackQuery)
+# MENSAJES DE TELEGRAM
 # ============================================================
-async def manejar_botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+async def procesar_mensaje(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+
+    msg = update.message
+
+    if not msg or update.effective_chat.type != "private":
+        return
+
+    mensaje = (msg.text or "").strip()
+
+    if not mensaje:
+        return
+
+    if mensaje == "/id":
+        await msg.reply_text(
+            f"Tu ID de Telegram: {update.effective_user.id}"
+        )
+        return
+
+    if not autorizado(update):
+        await msg.reply_text(
+            "El asistente se encuentra en pruebas privadas. "
+            "Escribe /id para solicitar acceso."
+        )
+        return
+
+    if mensaje == "/start":
+        await msg.reply_text(
+            BIENVENIDA,
+            reply_markup=MENU
+        )
+        return
+
+    opciones = {
+        "🏢 Buscar inmuebles":
+            "Quiero buscar una propiedad en alquiler.",
+
+        "📋 Requisitos":
+            "¿Qué documentos necesito para alquilar?",
+
+        "🗓️ Agendar visita":
+            "Quiero agendar una visita a un inmueble.",
+
+        "🧾 Mi comprobante":
+            "/notificacion",
+
+        "❓ Ayuda":
+            "/ayuda",
+
+        "🔄 Reiniciar":
+            "/reset"
+    }
+
+    mensaje = opciones.get(mensaje, mensaje)
+
+    if mensaje == "/ayuda":
+
+        await msg.reply_text(
+            "Puedes hablarme normalmente.\n\n"
+            "🏠 Busco un departamento en Miraflores "
+            "por 3000 soles.\n\n"
+            "🗓️ Quiero visitar el inmueble INM0016.\n\n"
+            "📋 ¿Qué documentos necesito para alquilar?\n\n"
+            "🧾 Escribe /notificacion para obtener "
+            "tu comprobante."
+        )
+        return
+
+    await consultar_agente(
+        update, context, mensaje
+    )
+
+
+# ============================================================
+# BOTONES
+# ============================================================
+
+async def manejar_botones(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+
     query = update.callback_query
+
+    if not update.effective_chat or update.effective_chat.type != "private":
+        await query.answer()
+        return
+
+    if not autorizado(update):
+        await query.answer(
+            "Acceso no autorizado.",
+            show_alert=True
+        )
+        return
+
+    comando = context.user_data.get(
+        "botones", {}
+    ).get(query.data)
+
+    if not comando:
+        await query.answer(
+            "Este botón ya no está vigente.",
+            show_alert=True
+        )
+        return
+
+    context.user_data.pop("botones", None)
+
     await query.answer()
-    
-    # Simulamos que el usuario escribió "Sí" o "No"
-    mensaje_simulado = "Sí" if query.data == "confirmar_visita" else "No"
-    
-    # Inyectamos el mensaje en el flujo normal
-    update.message = query.message
-    update.message.text = mensaje_simulado
-    
-    await query.edit_message_reply_markup(reply_markup=None) # Quitamos los botones
-    await procesar_mensaje(update, context)
+
+    try:
+        await query.edit_message_reply_markup(
+            reply_markup=None
+        )
+    except TelegramError:
+        pass
+
+    await consultar_agente(
+        update, context, comando
+    )
+
 
 # ============================================================
 # EJECUCIÓN
 # ============================================================
+
 async def configurar_bot(app):
+
     await app.bot.set_my_commands([
         BotCommand("start", "Iniciar conversación"),
-        BotCommand("ayuda", "Mostrar ayuda")
+        BotCommand("ayuda", "Mostrar ayuda"),
+        BotCommand("reset", "Reiniciar conversación"),
+        BotCommand("id", "Consultar mi ID")
     ])
 
+
+async def manejar_error(update, context):
+    print(
+        f"Telegram: {type(context.error).__name__}",
+        flush=True
+    )
+
+
 def main():
-    app = Application.builder().token(TOKEN).post_init(configurar_bot).build()
-    
-    # Manejador de texto
-    app.add_handler(MessageHandler(filters.TEXT & filters.ChatType.PRIVATE, procesar_mensaje))
-    # Manejador de botones
-    app.add_handler(CallbackQueryHandler(manejar_botones))
-    
-    print("Bot iniciado. Presiona CTRL+C para salir.")
+
+    if not TOKEN:
+        raise RuntimeError(
+            "Falta configurar TELEGRAM_BOT_TOKEN"
+        )
+
+    app = (
+        Application.builder()
+        .token(TOKEN)
+        .concurrent_updates(False)
+        .post_init(configurar_bot)
+        .build()
+    )
+
+    app.add_handler(
+        MessageHandler(
+            filters.TEXT & filters.ChatType.PRIVATE,
+            procesar_mensaje
+        )
+    )
+
+    app.add_handler(
+        CallbackQueryHandler(
+            manejar_botones,
+            pattern=r"^ia:"
+        )
+    )
+
+    app.add_error_handler(manejar_error)
+
+    print("InmoAgent AI - Telegram iniciado", flush=True)
+
     app.run_polling(drop_pending_updates=True)
+
 
 if __name__ == "__main__":
     main()
