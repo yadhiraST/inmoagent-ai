@@ -18,7 +18,9 @@ from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent
 
-DATA_DIR = BASE_DIR / "data"
+DATA_DIR = Path(
+    os.getenv("DATA_DIR", str(BASE_DIR / "data"))
+)
 
 DATA_PROCESADA = DATA_DIR / "data_procesada"
 
@@ -45,7 +47,9 @@ APP_VERSION = os.getenv("APP_VERSION", "1.0.0")
 
 APP_HOST = os.getenv("APP_HOST", "127.0.0.1")
 
-APP_PORT = int(os.getenv("APP_PORT", "8000"))
+APP_PORT = int(
+    os.getenv("PORT", os.getenv("APP_PORT", "8000"))
+)
 
 
 # ============================================================
