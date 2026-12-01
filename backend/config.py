@@ -28,7 +28,15 @@ DB_PATH = DATA_DIR / "inmobiliaria.db"
 
 CHROMA_PATH = DATA_DIR / "chroma_db"
 
-EMBEDDING_PATH = DATA_DIR / "embedding_model"
+# Ruta del modelo de embeddings.
+# En local utiliza data/embedding_model.
+# En Railway utiliza una ruta independiente del volumen.
+EMBEDDING_PATH = Path(
+    os.getenv(
+        "EMBEDDING_PATH",
+        str(DATA_DIR / "embedding_model")
+    )
+)
 
 RAG_CONFIG_PATH = DATA_DIR / "config_rag.json"
 
