@@ -31,6 +31,7 @@ export default function ChatAssistant() {
   const [entrada, setEntrada] = useState("");
   const [cargando, setCargando] = useState(false);
   const [pendiente, setPendiente] = useState(false);
+  const [visitaRegistrada, setVisitaRegistrada] = useState(false);
   const [correoPendiente, setCorreoPendiente] = useState(false);
 
   const sessionId = useRef<string | null>(null);
@@ -81,11 +82,20 @@ export default function ChatAssistant() {
       
       setPendiente(resultado.pendiente_confirmacion);
       setCorreoPendiente(Boolean(resultado.pendiente_correo));
+      // Mostrar acciones cuando la visita se registre correctamente.
+      if (resultado.tools?.includes("registrar_visita")) {
+        setVisitaRegistrada(true);
+      }
+
+      if (resultado.sesion_cerrada) {
+        setVisitaRegistrada(false);
+      }
 
       if (mensaje.toLowerCase() === "/reset") {
         setMensajes([BIENVENIDA]);
         setPendiente(false);
         setCorreoPendiente(false);
+        setVisitaRegistrada(false);
         return;
       }
 
@@ -102,6 +112,7 @@ export default function ChatAssistant() {
         sessionId.current = null;
         setPendiente(false);
         setCorreoPendiente(false);
+        setVisitaRegistrada(false);
         respuesta = "Tu sesión ha expirado. Puedes comenzar una nueva consulta. Las solicitudes anteriores se conservan.";
       }
       setMensajes((prev) => [...prev, { rol: "asistente", contenido: respuesta }]);
@@ -221,7 +232,39 @@ export default function ChatAssistant() {
               </button>
             </div>
           )}
+          {/* ACCIONES DISPONIBLES DESPUÉS DE REGISTRAR UNA VISITA */}
+          {visitaRegistrada && !pendiente && !correoPendiente && (
+            <div className="space-y-2 border-t border-[#E0E6DF] bg-white p-3">
 
+              <p className="text-xs font-semibold text-[#65877A]">
+                Acciones de mi solicitud
+              </p>
+
+              <button
+                disabled={cargando}
+                onClick={() => enviar("/notificacion")}
+                className="flex w-full items-center justify-center gap-2
+                rounded-xl bg-[#173F38] p-3 text-xs font-semibold
+                text-white hover:bg-[#285B50] transition"
+              >
+                <FileText size={17} />
+                Ver mi comprobante
+              </button>
+
+              <button
+                disabled={cargando}
+                onClick={() => enviar("Quiero seguir buscando inmuebles.")}
+                className="flex w-full items-center justify-center gap-2
+                rounded-xl border border-[#E0E6DF] bg-white p-3
+                text-xs font-semibold text-[#173F38]
+                hover:bg-[#F1F6F3] transition"
+              >
+                <House size={17} />
+                Seguir buscando inmuebles
+              </button>
+
+            </div>
+          )}
           <form onSubmit={(e) => { e.preventDefault(); enviar(entrada); }} className="shrink-0 bg-white p-3 border-t border-[#E0E6DF]">
             <div className="flex items-center gap-2 rounded-2xl border border-[#E0E6DF] bg-[#FDFBF7] p-2">
               <input type="text" value={entrada} maxLength={2000} onChange={(e) => setEntrada(e.target.value)} placeholder="¿En qué puedo ayudarte?" className="min-w-0 flex-1 bg-transparent px-2 py-2 text-sm outline-none" />
