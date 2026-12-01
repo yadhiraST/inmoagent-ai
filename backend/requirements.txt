@@ -1,3 +1,7 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+
+torch==2.15.0+cpu; sys_platform == "linux"
+
 fastapi
 uvicorn[standard]
 google-genai
@@ -8,6 +12,5 @@ requests
 python-dotenv
 pydantic
 jinja2
-
 python-telegram-bot
 httpx
