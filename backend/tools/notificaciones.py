@@ -12,6 +12,13 @@ from html import escape
 from email.message import EmailMessage
 
 from tools.visitas import consultar_visita
+import base64
+import json
+import time
+
+from contextlib import closing
+from email.headerregistry import Address
+from database import conectar
 
 # ============================================================
 # 1. GENERAR COMPROBANTE (HTML)
@@ -216,15 +223,222 @@ def enviar_correo_resend(id_visita: str) -> dict:
 
 
 # ============================================================
-# 4. SELECCIONAR PROVEEDOR DE CORREO
+# ENVÍO DE COMPROBANTES MEDIANTE GMAIL API
+# ============================================================
+
+def enviar_correo_gmail(id_visita: str) -> dict:
+
+    token_json = os.getenv("GMAIL_TOKEN_JSON", "").strip()
+    remitente = os.getenv("GMAIL_FROM", "").strip()
+
+    if not token_json or not remitente:
+        return {
+            "enviado": False,
+            "error": "Gmail no está configurado."
+        }
+
+    resultado = generar_notificacion(id_visita)
+
+    if "error" in resultado:
+        return {
+            "enviado": False,
+            "error": resultado["error"]
+        }
+
+    # Utilizamos el correo ingresado por cada cliente.
+    destinatario = resultado["destinatario"].strip().lower()
+
+    try:
+        direccion = Address(addr_spec=destinatario)
+
+        if not direccion.username or "." not in direccion.domain:
+            raise ValueError("Correo inválido")
+
+        credenciales = json.loads(token_json)
+
+        mensaje = EmailMessage()
+        mensaje["From"] = Address(
+            display_name="InmoAgent AI",
+            addr_spec=remitente
+        )
+        mensaje["To"] = direccion
+        mensaje["Subject"] = resultado["asunto"]
+        mensaje.set_content("Comprobante de solicitud de visita.")
+        mensaje.add_alternative(
+            resultado["html"],
+            subtype="html"
+        )
+
+    except (ValueError, TypeError):
+        return {
+            "enviado": False,
+            "error": "Correo o configuración inválidos."
+        }
+
+    # ========================================================
+    # CONTROL DE ENVÍOS Y DUPLICADOS
+    # ========================================================
+
+    ahora = int(time.time())
+
+    with closing(conectar()) as con, con:
+
+        con.execute("BEGIN IMMEDIATE")
+
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS envios_gmail (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id_visita TEXT NOT NULL,
+                destinatario TEXT NOT NULL,
+                fecha INTEGER NOT NULL,
+                estado TEXT NOT NULL
+            )
+        """)
+
+        anterior = con.execute("""
+            SELECT estado FROM envios_gmail
+            WHERE id_visita = ?
+            AND estado IN (
+                'ENVIADO', 'EN_PROCESO', 'INCIERTO'
+            )
+        """, (id_visita,)).fetchone()
+
+        if anterior:
+            return {
+                "enviado": False,
+                "error": "Este comprobante ya tiene un envío registrado."
+            }
+
+        total = con.execute("""
+            SELECT COUNT(*) FROM envios_gmail
+            WHERE fecha >= ?
+        """, (ahora - 86400,)).fetchone()[0]
+
+        por_correo = con.execute("""
+            SELECT COUNT(*) FROM envios_gmail
+            WHERE destinatario = ? AND fecha >= ?
+        """, (destinatario, ahora - 86400)).fetchone()[0]
+
+        if total >= 20 or por_correo >= 3:
+            return {
+                "enviado": False,
+                "error": "Se alcanzó el límite temporal de envíos."
+            }
+
+        cursor = con.execute("""
+            INSERT INTO envios_gmail
+            (id_visita, destinatario, fecha, estado)
+            VALUES (?, ?, ?, 'EN_PROCESO')
+        """, (id_visita, destinatario, ahora))
+
+        id_envio = cursor.lastrowid
+
+    def actualizar_estado(estado):
+        with closing(conectar()) as con, con:
+            con.execute("""
+                UPDATE envios_gmail
+                SET estado = ?
+                WHERE id = ?
+            """, (estado, id_envio))
+
+            if estado == "ENVIADO":
+                con.execute("""
+                    UPDATE visitas
+                    SET notificado = 1
+                    WHERE id_visita = ?
+                """, (id_visita,))
+
+    # ========================================================
+    # RENOVACIÓN AUTOMÁTICA DEL TOKEN
+    # ========================================================
+
+    try:
+        token = requests.post(
+            "https://oauth2.googleapis.com/token",
+            data={
+                "client_id": credenciales["client_id"],
+                "client_secret": credenciales["client_secret"],
+                "refresh_token": credenciales["refresh_token"],
+                "grant_type": "refresh_token"
+            },
+            timeout=15
+        )
+
+        token.raise_for_status()
+        access_token = token.json()["access_token"]
+
+    except (requests.RequestException, KeyError, ValueError):
+
+        actualizar_estado("FALLIDO")
+
+        return {
+            "enviado": False,
+            "error": "No se pudo renovar la autorización de Gmail."
+        }
+
+    # ========================================================
+    # ENVÍO DEL CORREO
+    # ========================================================
+
+    mensaje_codificado = base64.urlsafe_b64encode(
+        mensaje.as_bytes()
+    ).decode("utf-8")
+
+    try:
+
+        respuesta = requests.post(
+            "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json"
+            },
+            json={"raw": mensaje_codificado},
+            timeout=20
+        )
+
+        if respuesta.ok:
+
+            actualizar_estado("ENVIADO")
+
+            return {
+                "enviado": True,
+                "aviso": "Comprobante aceptado por Gmail."
+            }
+
+        actualizar_estado(
+            "INCIERTO" if respuesta.status_code >= 500
+            else "FALLIDO"
+        )
+
+        print(f"Gmail API HTTP: {respuesta.status_code}")
+
+        return {
+            "enviado": False,
+            "error": f"Gmail rechazó el envío (HTTP {respuesta.status_code})."
+        }
+
+    except requests.RequestException:
+
+        actualizar_estado("INCIERTO")
+
+        return {
+            "enviado": False,
+            "error": "No se pudo verificar el envío. Revisa tu correo."
+        }
+
+
+# ============================================================
+# SELECCIÓN DEL PROVEEDOR
 # ============================================================
 
 def enviar_correo(id_visita: str) -> dict:
-    """Selecciona Resend en la nube o SMTP en local."""
 
     proveedor = os.getenv(
         "EMAIL_PROVIDER", "smtp"
     ).strip().lower()
+
+    if proveedor == "gmail":
+        return enviar_correo_gmail(id_visita)
 
     if proveedor == "resend":
         return enviar_correo_resend(id_visita)
